@@ -75,9 +75,9 @@ export enum CommandFlags {
   /** A bitmask that selects calltype flags */
   CALLTYPE_MASK = 0x03,
   /** Specifies that this is an extended command, with an additional command word for indices. Internal use only. */
-  EXTENDED_COMMAND = 0x40,
+  EXTENDED_COMMAND = 0x80,
   /** Specifies that the return value of this call should be wrapped in a `bytes`. Internal use only. */
-  TUPLE_RETURN = 0x80,
+  TUPLE_RETURN = 0x40,
 }
 
 /**
@@ -409,6 +409,25 @@ interface PlannerState {
   state: Array<string>;
 }
 
+/** The VM reads at most 32 argument indices (one extended-command word). */
+const MAX_ARGS = 32;
+/**
+ * Highest usable state slot. A slot index is 7 bits; with the dynamic flag (0x80) set, slots
+ * 0x7e and 0x7f would encode as 0xfe (USE_STATE) and 0xff (end of args / no output).
+ */
+const MAX_SLOT = 0x7d;
+
+function checkSlot(slot: number): number {
+  if (slot > MAX_SLOT) {
+    throw new Error(
+      `Plan needs state slot ${slot}, but weiroll supports at most ${
+        MAX_SLOT + 1
+      } state slots`
+    );
+  }
+  return slot;
+}
+
 function padArray(a: Array<number>, len: number, value: number): Array<number> {
   return a.concat(new Array<number>(len - a.length).fill(value));
 }
@@ -660,8 +679,11 @@ export class Planner {
       } else {
         throw new Error(`Unknown function argument type '${typeof arg}'`);
       }
-      if (isDynamicType(arg.param)) {
-        slot |= 0x80;
+      if (slot !== 0xfe) {
+        checkSlot(slot);
+        if (isDynamicType(arg.param)) {
+          slot |= 0x80;
+        }
       }
       args.push(slot);
     });
@@ -699,6 +721,11 @@ export class Planner {
         ps.state
       );
 
+      if (args.length > MAX_ARGS) {
+        throw new Error(
+          `Function ${command.call.fragment.name} needs ${args.length} arguments, but weiroll supports at most ${MAX_ARGS}`
+        );
+      }
       if (args.length > 6) {
         flags |= CommandFlags.EXTENDED_COMMAND;
       }
@@ -724,6 +751,7 @@ export class Planner {
         if (ps.freeSlots.length > 0) {
           ret = ps.freeSlots.pop() as number;
         }
+        checkSlot(ret);
 
         // Store the slot mapping
         ps.returnSlotMap.set(command, ret);
@@ -739,7 +767,12 @@ export class Planner {
           ps.state.push('0x');
         }
 
-        if (isDynamicType(command.call.fragment.outputs?.[0])) {
+        // A tuple return is written to the slot as raw bytes, and the VM uses the output byte
+        // unmasked, so the dynamic flag must only be set for ordinary dynamic returns.
+        if (
+          (flags & CommandFlags.TUPLE_RETURN) === 0 &&
+          isDynamicType(command.call.fragment.outputs?.[0])
+        ) {
           ret |= 0x80;
         }
       } else if (

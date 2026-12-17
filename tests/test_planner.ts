@@ -526,7 +526,7 @@ describe('Planner', () => {
     const { commands } = planner.plan();
     expect(commands.length).to.equal(2);
     expect(commands[0]).to.equal(
-      '0xe473580d40000000000000ffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+      '0xe473580d80000000000000ffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
     );
     expect(commands[1]).to.equal(
       '0x00010203040506ffffffffffffffffffffffffffffffffffffffffffffffffff'
@@ -546,8 +546,71 @@ describe('Planner', () => {
     planner.add(Test.acceptsBytes(ret));
     const { commands } = planner.plan();
     expect(commands).to.deep.equal([
-      '0x61a7e05e80ffffffffffff00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+      '0x61a7e05e40ffffffffffff00eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
       '0x3e9ef66a0080ffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
     ]);
+  });
+
+  it('uses the VM flag bits (EXTENDED_COMMAND = 0x80, TUPLE_RETURN = 0x40)', () => {
+    expect(CommandFlags.EXTENDED_COMMAND).to.equal(0x80);
+    expect(CommandFlags.TUPLE_RETURN).to.equal(0x40);
+  });
+
+  it('does not set the dynamic bit on a raw tuple return whose first output is dynamic', () => {
+    const Test = Contract.createLibrary(
+      new ethers.Contract(SAMPLE_ADDRESS, [
+        'function returnsDynamicFirst() returns(bytes a, uint b)',
+        'function acceptsBytes(bytes raw)',
+      ])
+    );
+
+    const planner = new Planner();
+    const ret = planner.add(Test.returnsDynamicFirst().rawValue());
+    planner.add(Test.acceptsBytes(ret));
+    const { commands } = planner.plan();
+    // output byte is the plain slot (0x00), not 0x80: the VM writes tuples to state[outputByte]
+    expect(commands[0]).to.equal(
+      hexConcat([
+        Test.interface.getSighash('returnsDynamicFirst'),
+        '0x40ffffffffffff00',
+        SAMPLE_ADDRESS,
+      ])
+    );
+  });
+
+  it('rejects calls with more than 32 arguments', () => {
+    const sig = `function many(${new Array(33).fill('uint').join(',')})`;
+    const Test = Contract.createLibrary(
+      new ethers.Contract(SAMPLE_ADDRESS, [sig])
+    );
+    const planner = new Planner();
+    planner.add(Test.many(...Array.from({ length: 33 }, (_, i) => i)));
+    expect(() => planner.plan()).to.throw('at most 32');
+  });
+
+  it('accepts calls with exactly 32 arguments', () => {
+    const sig = `function many(${new Array(32).fill('uint').join(',')})`;
+    const Test = Contract.createLibrary(
+      new ethers.Contract(SAMPLE_ADDRESS, [sig])
+    );
+    const planner = new Planner();
+    planner.add(Test.many(...Array.from({ length: 32 }, (_, i) => i)));
+    const { commands } = planner.plan();
+    expect(commands[1]).to.equal(
+      hexConcat([Array.from({ length: 32 }, (_, i) => i)])
+    );
+  });
+
+  it('rejects plans that need more than 126 state slots', () => {
+    const Test = Contract.createLibrary(
+      new ethers.Contract(SAMPLE_ADDRESS, ['function f(uint a)'])
+    );
+    const ok = new Planner();
+    for (let i = 0; i < 126; i++) ok.add(Test.f(i));
+    expect(ok.plan().state.length).to.equal(126);
+
+    const tooMany = new Planner();
+    for (let i = 0; i < 127; i++) tooMany.add(Test.f(i));
+    expect(() => tooMany.plan()).to.throw('at most 126 state slots');
   });
 });
